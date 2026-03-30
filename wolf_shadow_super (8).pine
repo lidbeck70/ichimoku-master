@@ -1,0 +1,457 @@
+// =============================================================================
+// WOLF x SHADOW SUPER v2.0 - TREND RIDER
+// =============================================================================
+// SHADOW engine (Core/Trim, Regime Score, EMA events, Order Blocks)
+// + WOLF upgrades (Ichimoku score, EMA200, ATR stops, partial TP, circuit breakers)
+// + v2 optimizations: breakeven SL, bars-in-trade guards, Kijun trail after TP1
+// =============================================================================
+
+//@version=6
+strategy("WOLF x SHADOW v2.0",
+     overlay                = true,
+     initial_capital         = 100000,
+     commission_type         = strategy.commission.percent,
+     commission_value        = 0.05,
+     slippage                = 1,
+     process_orders_on_close = false,
+     calc_on_every_tick      = false,
+     pyramiding              = 10)
+
+// =============================================================================
+// INPUTS
+// =============================================================================
+
+// --- Position Management ---
+grpPos = "POSITION MANAGEMENT"
+corePct = input.float(50, "Core size % of equity", minval=10, maxval=90, group=grpPos)
+trimPct = 100.0 - corePct
+addPct  = input.float(10, "Base ADD % (Trim pyramid)", minval=1, maxval=50, group=grpPos)
+
+// --- EMA Stack ---
+grpEMA = "EMA STACK"
+emaPulseLen = input.int(10,  "EMA 10 (Pulse)",  minval=1, group=grpEMA)
+emaFastLen  = input.int(20,  "EMA 20 (Fast)",   minval=1, group=grpEMA)
+emaSlowLen  = input.int(50,  "EMA 50 (Slow)",   minval=1, group=grpEMA)
+emaMacroLen = input.int(200, "EMA 200 (Macro)",  minval=1, group=grpEMA)
+
+// --- Ichimoku (score booster, not gate) ---
+grpIchi = "ICHIMOKU (SCORE BOOST)"
+i_useIchi      = input.bool(true, "Enable Ichimoku scoring", group=grpIchi)
+i_convLen      = input.int(9,   "Tenkan-sen",    minval=1, group=grpIchi)
+i_baseLen      = input.int(26,  "Kijun-sen",     minval=1, group=grpIchi)
+i_spanBLen     = input.int(52,  "Senkou Span B", minval=1, group=grpIchi)
+i_displacement = input.int(26,  "Displacement",  minval=1, group=grpIchi)
+
+// --- Momentum / Extension ---
+grpMom = "MOMENTUM / CYCLE"
+rsiLen   = input.int(14,    "RSI Length",         group=grpMom)
+rsiHot   = input.int(70,    "RSI Hot (overbought)", group=grpMom)
+extPct   = input.float(2.7, "Overextension % above EMA10", step=0.1, group=grpMom)
+cooldownBars = input.int(4, "Cooldown bars after SELL", minval=0, group=grpMom)
+
+// --- Order Blocks ---
+grpOB = "ORDER BLOCKS"
+obLookback = input.int(5, "OB Lookback", minval=2, group=grpOB)
+
+// --- Exit / Risk ---
+grpExit = "EXIT / RISK"
+atrLen     = input.int(14,    "ATR Length",           minval=1, group=grpExit)
+atrMult    = input.float(2.5, "ATR Stop Multiplier",  minval=0.5, step=0.1, group=grpExit)
+tp1RR      = input.float(2.5, "Trim TP1 R:R",         minval=1.0, step=0.5, group=grpExit)
+tp1Pct     = input.int(15,    "Trim TP1 Exit %",      minval=1, maxval=100, group=grpExit)
+tp2RR      = input.float(4.0, "Trim TP2 R:R",         minval=1.5, step=0.5, group=grpExit)
+tp2Pct     = input.int(15,    "Trim TP2 Exit %",      minval=1, maxval=100, group=grpExit)
+
+// --- Circuit Breakers ---
+grpBreak = "CIRCUIT BREAKERS"
+dailyBreakerPct  = input.float(-8.0,  "Daily breaker %",  maxval=0, step=0.5, group=grpBreak)
+weeklyBreakerPct = input.float(-15.0, "Weekly breaker %", maxval=0, step=0.5, group=grpBreak)
+
+// --- Sector ---
+grpSector = "SECTOR ETF"
+sectorETFInput = input.symbol("AMEX:XLK", "Sector ETF", group=grpSector)
+
+// --- Backtest ---
+grpBT = "BACKTESTING"
+i_useTestPeriod = input.bool(false, "Limit Test Period", group=grpBT)
+i_testStart     = input.time(timestamp("2020-01-01"), "Start Date", group=grpBT)
+i_testEnd       = input.time(timestamp("2026-12-31"), "End Date",   group=grpBT)
+
+// --- Panel ---
+grpPanel = "PANEL"
+i_showPanel = input.bool(true, "Show HUD Panel", group=grpPanel)
+
+// =============================================================================
+// HELPERS
+// =============================================================================
+inTestPeriod() =>
+    i_useTestPeriod ? (time >= i_testStart and time <= i_testEnd) : true
+
+f_qtyFromPct(pct) =>
+    (strategy.equity * (pct / 100.0)) / close
+
+// Sector ETF: use input.symbol which provides full "EXCHANGE:TICKER" format
+sectorETF = sectorETFInput
+
+// =============================================================================
+// EMA STACK (10 / 20 / 50 / 200)
+// =============================================================================
+ema10 = ta.ema(close, emaPulseLen)
+ema20 = ta.ema(close, emaFastLen)
+ema50 = ta.ema(close, emaSlowLen)
+ema200 = ta.ema(close, emaMacroLen)
+
+emaTrend     = ema10 > ema20 and ema20 > ema50 and close > ema50
+emaStackFull = ema10 > ema20 and ema20 > ema50 and ema50 > ema200
+aboveMacro   = close > ema200
+trendExit    = not emaTrend
+
+// =============================================================================
+// ICHIMOKU (score booster, not entry gate)
+// =============================================================================
+donchian(len) => math.avg(ta.lowest(len), ta.highest(len))
+
+tenkan  = donchian(i_convLen)
+kijun   = donchian(i_baseLen)
+senkouA = math.avg(tenkan, kijun)
+senkouB = donchian(i_spanBLen)
+chikou  = close
+
+kumoTop    = math.max(senkouA[i_displacement], senkouB[i_displacement])
+kumoBottom = math.min(senkouA[i_displacement], senkouB[i_displacement])
+
+// Ichimoku sub-scores (each 0 or points)
+ichiAboveKumo  = close > kumoTop
+ichiTKBull     = tenkan > kijun
+ichiChikouOK   = chikou > close[i_displacement]
+ichiBullTwist  = senkouA > senkouB
+
+ichiScore = 0
+ichiScore += (i_useIchi and ichiAboveKumo)  ? 5 : 0
+ichiScore += (i_useIchi and ichiTKBull)     ? 5 : 0
+ichiScore += (i_useIchi and ichiChikouOK)   ? 3 : 0
+ichiScore += (i_useIchi and ichiBullTwist)  ? 2 : 0
+// Ichi max = 15
+
+// =============================================================================
+// MOMENTUM / EXTENSION / ORDER BLOCKS
+// =============================================================================
+rsi = ta.rsi(close, rsiLen)
+extDecimal = extPct / 100.0
+overExtended = close > ema10 * (1.0 + extDecimal) or rsi > rsiHot
+
+momentumUp   = rsi > rsi[1] and rsi[1] > rsi[2]
+momentumDown = rsi < rsi[1] and rsi[1] < rsi[2]
+weaknessSeq  = close < ema10 and close[1] < ema10
+
+bullOB = low <= ta.lowest(low, obLookback)[1] and close > open
+bearOB = high >= ta.highest(high, obLookback)[1] and close < open
+
+// =============================================================================
+// EMA EVENTS
+// =============================================================================
+emaCrossUp = ta.crossover(ema10, ema20) and close > ema50
+emaReclaim = close > ema10 and close[1] <= ema10
+
+// =============================================================================
+// COOLDOWN
+// =============================================================================
+var int lastSellBar = 0
+inCooldown = (bar_index - lastSellBar) <= cooldownBars
+
+// =============================================================================
+// SHADOW NINE v3 -- 4-LAYER REGIME SCORE (0-125)
+// =============================================================================
+
+// --- MARKET (SPY) --- max 30
+spyClose  = request.security("AMEX:SPY", timeframe.period, close, gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+spyEma50  = request.security("AMEX:SPY", timeframe.period, ta.ema(close, 50), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+spyEma200 = request.security("AMEX:SPY", timeframe.period, ta.ema(close, 200), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+spyRsi    = request.security("AMEX:SPY", timeframe.period, ta.rsi(close, 14), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+spyAtr    = request.security("AMEX:SPY", timeframe.period, ta.atr(14), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+spyAtrPct = nz(spyClose) > 0 ? nz(spyAtr) / spyClose * 100.0 : 1.0
+
+marketScore = 0
+marketScore += nz(spyClose) > nz(spyEma50)  ? 10 : 0
+marketScore += nz(spyClose) > nz(spyEma200) ? 10 : 0
+marketScore += nz(spyRsi) > 50              ? 5  : 0
+marketScore += (spyAtrPct > 0.3 and spyAtrPct < 4.0) ? 5 : 0
+// max 30
+
+// --- SECTOR (using input.symbol for reliable cross-exchange data) --- max 30
+sectorClose  = request.security(sectorETF, timeframe.period, close, gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+sectorEma50  = request.security(sectorETF, timeframe.period, ta.ema(close, 50), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+sectorEma200 = request.security(sectorETF, timeframe.period, ta.ema(close, 200), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+sectorRsi    = request.security(sectorETF, timeframe.period, ta.rsi(close, 14), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+
+sectorScore = 0
+sectorScore += nz(sectorClose) > nz(sectorEma50)  ? 10 : 0
+sectorScore += nz(sectorClose) > nz(sectorEma200) ? 10 : 0
+sectorScore += nz(sectorRsi) > 50                 ? 10 : 0
+// max 30
+
+// --- STOCK --- max 50
+stockScore = 0
+stockScore += ema10 > ema20   ? 8  : 0
+stockScore += ema20 > ema50   ? 8  : 0
+stockScore += close > ema50   ? 8  : 0
+stockScore += close > ema200  ? 8  : 0
+stockScore += rsi > 50        ? 8  : 0
+stockScore += momentumUp      ? 10 : 0
+// max 50
+
+// --- ICHIMOKU LAYER --- max 15 (from above)
+
+// --- TOTAL REGIME SCORE ---
+regimeScore = marketScore + sectorScore + stockScore + ichiScore
+// Theoretical max: 30 + 30 + 50 + 15 = 125, practical strong = 90+
+
+// =============================================================================
+// DYNAMIC SIZING via Regime Score
+// =============================================================================
+addQty = regimeScore >= 90 ? f_qtyFromPct(addPct * 2.0) : regimeScore >= 70 ? f_qtyFromPct(addPct * 1.25) : regimeScore >= 50 ? f_qtyFromPct(addPct * 0.75) : f_qtyFromPct(addPct * 0.3)
+
+// Core size also scales: full size only when regime strong
+coreSizeAdj = regimeScore >= 70 ? corePct : regimeScore >= 50 ? corePct * 0.7 : corePct * 0.4
+trimSizeAdj = regimeScore >= 70 ? trimPct : regimeScore >= 50 ? trimPct * 0.7 : trimPct * 0.4
+
+// =============================================================================
+// ATR STOP (from SHADOW, improved)
+// =============================================================================
+atrVal  = ta.atr(atrLen)
+atrD    = request.security(syminfo.tickerid, "1D", ta.atr(atrLen), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+atrStop = strategy.position_size > 0 ? close - nz(atrD, atrVal) * atrMult : close + nz(atrD, atrVal) * atrMult
+atrHit  = strategy.position_size > 0 and close <= (strategy.opentrades.entry_price(0) - nz(atrD, atrVal) * atrMult)
+
+// =============================================================================
+// CIRCUIT BREAKERS
+// =============================================================================
+var float dailyEqStart = strategy.equity
+if ta.change(time("D")) != 0
+    dailyEqStart := strategy.equity
+dailyPnL = ((strategy.equity - dailyEqStart) / dailyEqStart) * 100.0
+dailyBreaker = dailyPnL <= dailyBreakerPct
+
+var float weeklyEqStart = strategy.equity
+if ta.change(time("W")) != 0
+    weeklyEqStart := strategy.equity
+weeklyPnL = ((strategy.equity - weeklyEqStart) / weeklyEqStart) * 100.0
+weeklyBreaker = weeklyPnL <= weeklyBreakerPct
+
+breakerOK = not dailyBreaker and not weeklyBreaker
+
+// =============================================================================
+// ENTRY CONDITIONS
+// =============================================================================
+entryOB  = emaTrend and bullOB
+entryEMA = emaTrend and (emaCrossUp or emaReclaim)
+
+// Main entry: EMA trend + (OB or EMA event or momentum) + regime decent + no cooldown
+// Added: prefer above EMA200 for extra safety (soft filter via regime score)
+longEntry = emaTrend and not inCooldown and breakerOK and inTestPeriod() and regimeScore >= 40 and (entryOB or entryEMA or momentumUp)
+
+// Add to winners: EMA reclaim while in position
+addCondition = emaTrend and emaReclaim and strategy.position_size > 0 and not inCooldown and breakerOK and regimeScore >= 50
+
+// =============================================================================
+// TRADE STATE TRACKING
+// =============================================================================
+var int barsInTrade = 0
+var bool trimTP1Hit = false
+
+if strategy.position_size != 0
+    barsInTrade += 1
+else
+    barsInTrade := 0
+    trimTP1Hit := false
+
+// Detect TP1 hit: closed trades increased while still in position
+if strategy.position_size > 0 and strategy.closedtrades > strategy.closedtrades[1]
+    trimTP1Hit := true
+
+// =============================================================================
+// EXIT CONDITIONS
+// =============================================================================
+
+// Below EMA50 counter
+var int belowEma50Count = 0
+if close < ema50
+    belowEma50Count += 1
+else
+    belowEma50Count := 0
+
+// CORE exit: price below EMA50 for 3 bars AND at least 5 bars in trade
+coreEma50Exit = belowEma50Count >= 3 and barsInTrade > 5
+
+// TRIM exit: price below EMA50 for 2 bars AND at least 8 bars in trade
+trimEma50Exit = belowEma50Count >= 2 and barsInTrade > 8
+
+// Kijun trail for TRIM: ONLY after TP1 has been hit
+kijunTrailExit = trimTP1Hit and close < kijun and close < ema10 and barsInTrade > 5
+
+// ATR catastrophe stop
+atrCatastrophe = strategy.position_size > 0 and atrHit
+
+// =============================================================================
+// ORDERS
+// =============================================================================
+
+// --- Entry: Core + Trim ---
+if strategy.position_size == 0 and longEntry
+    strategy.entry("CORE", strategy.long, qty = f_qtyFromPct(coreSizeAdj))
+    strategy.entry("TRIM", strategy.long, qty = f_qtyFromPct(trimSizeAdj))
+    trimTP1Hit := false
+
+// --- Add to Trim ---
+if addCondition
+    strategy.entry("TRIM", strategy.long, qty = addQty)
+
+// --- Trim exits with dynamic SL (breakeven after TP1) ---
+if strategy.position_size > 0
+    float ep  = strategy.opentrades.entry_price(0)
+    float slD = nz(atrD, atrVal) * atrMult
+
+    // SL moves to breakeven after TP1 hits
+    float trimSL = trimTP1Hit ? ep : ep - slD
+
+    // TP1: take only 15% at 2.5R
+    float tp1P = ep + slD * tp1RR
+    strategy.exit("TP1_TRIM", "TRIM", qty_percent = tp1Pct, limit = tp1P, stop = trimSL, comment_profit = "TP1", comment_loss = trimTP1Hit ? "BE" : "SL")
+
+    // TP2: take 15% at 4R
+    float tp2P = ep + slD * tp2RR
+    strategy.exit("TP2_TRIM", "TRIM", qty_percent = tp2Pct, limit = tp2P, stop = trimSL, comment_profit = "TP2", comment_loss = trimTP1Hit ? "BE" : "SL")
+
+    // CORE: very wide catastrophe stop only (1.8x ATR)
+    float coreStop = ep - slD * 1.8
+    strategy.exit("CORE_SL", "CORE", stop = coreStop, comment_loss = "CORE CAT")
+
+// --- TRIM: Kijun trail (ONLY after TP1 hit, close below Kijun + EMA10) ---
+if kijunTrailExit and strategy.position_size > 0
+    strategy.close("TRIM", comment = "KIJUN TRAIL")
+    lastSellBar := bar_index
+
+// --- TRIM: EMA50 break (2 bars, min 8 bars in trade) ---
+if trimEma50Exit and strategy.position_size > 0
+    strategy.close("TRIM", comment = "TRIM EMA50")
+    lastSellBar := bar_index
+
+// --- CORE: EMA50 break (3 bars, min 5 bars in trade) ---
+if coreEma50Exit and strategy.position_size > 0
+    strategy.close("CORE", comment = "CORE EMA50")
+    lastSellBar := bar_index
+
+// --- ATR catastrophe ---
+if atrCatastrophe
+    strategy.close("CORE", comment = "CORE CAT")
+    strategy.close("TRIM", comment = "TRIM CAT")
+    lastSellBar := bar_index
+
+// --- Circuit breaker: BLOCKS entries only, does NOT close positions ---
+// (handled in entry conditions via breakerOK)
+
+// =============================================================================
+// PLOTS
+// =============================================================================
+
+// --- EMA Stack ---
+plot(ema10,  "EMA 10",  color = color.new(#00BCD4, 0), linewidth = 1)
+plot(ema20,  "EMA 20",  color = color.new(#FF9800, 0), linewidth = 2)
+plot(ema50,  "EMA 50",  color = color.new(#9C27B0, 0), linewidth = 2)
+plot(ema200, "EMA 200", color = color.new(#FFFFFF, 30), linewidth = 3)
+
+// --- Ichimoku (subtle) ---
+pA = plot(i_useIchi ? senkouA : na, offset = i_displacement - 1, color = color.new(#A5D6A7, 60), linewidth = 1, title = "Senkou A")
+pB = plot(i_useIchi ? senkouB : na, offset = i_displacement - 1, color = color.new(#EF9A9A, 60), linewidth = 1, title = "Senkou B")
+fill(pA, pB, color = senkouA > senkouB ? color.new(#4CAF50, 92) : color.new(#F44336, 92), title = "Kumo")
+plot(i_useIchi ? tenkan : na, color = color.new(#2962FF, 70), linewidth = 1, title = "Tenkan")
+plot(i_useIchi ? kijun : na,  color = color.new(#B71C1C, 70), linewidth = 1, title = "Kijun")
+
+// --- Entry signals ---
+plotshape(longEntry and strategy.position_size == 0, style = shape.triangleup, location = location.belowbar, color = color.new(#00E676, 0), size = size.normal, title = "Entry")
+plotshape(addCondition, style = shape.diamond, location = location.belowbar, color = color.new(#00BCD4, 0), size = size.tiny, title = "Add")
+
+// --- Background ---
+bgcolor(dailyBreaker ? color.new(#FF0000, 90) : weeklyBreaker ? color.new(#FF6600, 92) : na, title = "Breaker BG")
+bgcolor(emaStackFull ? color.new(#00E676, 96) : na, title = "Full Stack BG")
+
+// =============================================================================
+// COMBINED HUD PANEL (WOLF x SHADOW)
+// Uses exact same pattern as original SHADOW v6 panel that worked
+// =============================================================================
+
+var table hud = table.new(position.top_right, 2, 9,
+     bgcolor=color.new(#050510, 0),
+     border_width=2,
+     border_color=color.new(#00ffff, 0),
+     frame_width=2,
+     frame_color=color.new(#ff00ff, 40))
+
+if i_showPanel
+    table.clear(hud, 0, 0, 1, 8)
+
+    // Header color
+    regClr = regimeScore >= 90 ? color.new(color.green, 0) : regimeScore >= 70 ? color.new(color.green, 30) : regimeScore >= 50 ? color.new(color.yellow, 0) : color.new(color.red, 0)
+
+    // Row 0: Header
+    table.cell(hud, 0, 0, "WOLF x SHADOW", text_color=color.new(#00ffff, 0), bgcolor=color.new(#050510, 0), text_size=size.normal)
+    table.cell(hud, 1, 0, str.tostring(regimeScore, "#"), text_color=color.white, bgcolor=regClr, text_size=size.large)
+
+    // Row 1: Market
+    mClr = marketScore == 30 ? color.new(color.green, 0) : color.new(color.red, 0)
+    table.cell(hud, 0, 1, "MARKET(SPY)", text_color=color.white, bgcolor=color.new(#101020, 0), text_size=size.small)
+    table.cell(hud, 1, 1, str.tostring(marketScore, "#") + "/30", text_color=color.white, bgcolor=mClr, text_size=size.normal)
+
+    // Row 2: Sector
+    secClr = sectorScore == 30 ? color.new(color.green, 0) : color.new(color.red, 0)
+    table.cell(hud, 0, 2, "SECTOR", text_color=color.white, bgcolor=color.new(#101020, 0), text_size=size.small)
+    table.cell(hud, 1, 2, str.tostring(sectorScore, "#") + "/30", text_color=color.white, bgcolor=secClr, text_size=size.normal)
+
+    // Row 3: Stock
+    stClr = stockScore == 50 ? color.new(color.green, 0) : color.new(color.red, 0)
+    table.cell(hud, 0, 3, "STOCK", text_color=color.white, bgcolor=color.new(#101020, 0), text_size=size.small)
+    table.cell(hud, 1, 3, str.tostring(stockScore, "#") + "/50", text_color=color.white, bgcolor=stClr, text_size=size.normal)
+
+    // Row 4: Ichimoku
+    icClr = ichiScore >= 12 ? color.new(color.green, 0) : color.new(color.red, 0)
+    table.cell(hud, 0, 4, "ICHIMOKU", text_color=color.white, bgcolor=color.new(#101020, 0), text_size=size.small)
+    table.cell(hud, 1, 4, str.tostring(ichiScore, "#") + "/15", text_color=color.white, bgcolor=icClr, text_size=size.normal)
+
+    // Row 5: EMA Stack
+    stTxt = emaStackFull ? "10>20>50>200" : emaTrend ? "10>20>50" : "WEAK"
+    stBg = emaStackFull ? color.new(color.green, 0) : emaTrend ? color.new(color.yellow, 0) : color.new(color.red, 0)
+    table.cell(hud, 0, 5, "EMA STACK", text_color=color.white, bgcolor=color.new(#101020, 0), text_size=size.small)
+    table.cell(hud, 1, 5, stTxt, text_color=color.white, bgcolor=stBg, text_size=size.small)
+
+    // Row 6: Risk
+    rkTxt = dailyBreaker ? "DAILY STOP" : weeklyBreaker ? "WEEKLY STOP" : "OK"
+    rkClr = breakerOK ? color.new(color.green, 0) : color.new(color.red, 0)
+    table.cell(hud, 0, 6, "RISK", text_color=color.white, bgcolor=color.new(#101020, 0), text_size=size.small)
+    table.cell(hud, 1, 6, rkTxt, text_color=color.white, bgcolor=rkClr, text_size=size.normal)
+
+    // Row 7: Position
+    pTxt = strategy.position_size > 0 ? "LONG" : "FLAT"
+    pClr = strategy.position_size > 0 ? color.new(color.green, 0) : color.new(color.gray, 0)
+    table.cell(hud, 0, 7, "POSITION", text_color=color.white, bgcolor=color.new(#101020, 0), text_size=size.small)
+    table.cell(hud, 1, 7, pTxt, text_color=color.white, bgcolor=pClr, text_size=size.normal)
+
+    // Row 8: Status
+    statusTxt = regimeScore >= 90 ? "STRONG" : "WEAK"
+    table.cell(hud, 0, 8, "STATUS", text_color=color.white, bgcolor=color.new(#101020, 0), text_size=size.small)
+    table.cell(hud, 1, 8, statusTxt, text_color=color.white, bgcolor=regClr, text_size=size.normal)
+
+// =============================================================================
+// ALERTS
+// =============================================================================
+if longEntry and strategy.position_size == 0
+    alert("WOLF x SHADOW: LONG entry on " + syminfo.ticker + " | Regime: " + str.tostring(regimeScore), alert.freq_once_per_bar)
+
+if coreEma50Exit and strategy.position_size > 0
+    alert("WOLF x SHADOW: CORE EMA50 EXIT on " + syminfo.ticker, alert.freq_once_per_bar)
+
+if not breakerOK
+    alert("WOLF x SHADOW: Circuit breaker hit", alert.freq_once_per_bar)
+
+// =============================================================================
+// END - WOLF x SHADOW SUPER v1.0
+// =============================================================================
